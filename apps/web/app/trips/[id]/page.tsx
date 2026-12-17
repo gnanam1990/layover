@@ -18,6 +18,7 @@ import { Timeline } from "../../../components/timeline";
 import { PassportHandoff } from "../../../components/passport";
 import { DemoPanel } from "../../../components/DemoPanel";
 import { DataReceipts } from "../../../components/DataReceipts";
+import { AskBar } from "../../../components/AskBar";
 import { Caption, Card, ExtLink, Skeleton, StatusChip } from "../../../components/ui";
 
 const usd = (dollars: number): Money => ({ amountMinor: String(Math.round(dollars * 100)), currency: "USD" });
@@ -75,6 +76,7 @@ export default function TripPage({ params }: { params: Promise<{ id: string }> }
     <>
       <TopBar protectedTrip={isProtected} />
       <main className="mx-auto max-w-[1200px] px-4 pb-32 pt-6">
+        <AskBar tripId={id} />
         {isProtected ? (
           <Dashboard detail={detail} events={events} connected={connected} onRefresh={refresh} />
         ) : (
@@ -434,7 +436,7 @@ function RescueBand({
       </div>
       {/* Fixed order (UI spec S4): 1 DoNot → 2 Tonight → 3 Rights → 4 Desk → 5 Claim */}
       {vw && <DoNotBanner text={vw.title} detail={vw.detail} />}
-      <Card aria-label="Tonight">
+      <Card aria-label="Tonight" id="tonight" tabIndex={-1}>
         <Caption>Tonight</Caption>
         {booked ? (
           <>

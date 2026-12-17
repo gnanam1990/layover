@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@layover/shared": "workspace:*",
+    "@openuidev/lang-core": "1.3.0",
     "hono": "^4.13.17",
     "openai": "^7.53.0",
     "viem": "^2.57.17",

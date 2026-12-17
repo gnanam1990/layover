@@ -2,8 +2,10 @@ import {
   formatMoney,
   minorOf,
   type HotelBooking,
+  type NoticeFacts,
   type Offer,
   type PolicyDecision,
+  type RightsAssessment,
   type RoomClass,
 } from "@layover/shared";
 import type { Clock } from "../clock";
@@ -48,6 +50,20 @@ const nextDay = (d: string) => {
   x.setUTCDate(x.getUTCDate() + 1);
   return x.toISOString().slice(0, 10);
 };
+
+/** The voucher warning's wording, from rule-pack data only (US DOT first, as it is the strictest). */
+export function voucherWarningCopy(
+  a: RightsAssessment,
+  facts: NoticeFacts | null,
+): { title: string; detail: string } {
+  const us = a.packs.find((p) => p.pack === "us_dot" && p.doNot.length);
+  const first = us ?? a.packs.find((p) => p.doNot.length);
+  const action = a.packs.flatMap((p) => p.actions)[0] ?? "";
+  return {
+    title: first?.doNot[0] ?? "Don't accept a voucher if you want cash",
+    detail: `${facts?.offeredVoucher ? "The airline offered a voucher. " : ""}${action}`.trim(),
+  };
+}
 
 /** Act 2 (TDD §8.3): voucher warning first, then a hotel near the origin airport inside the trip limits. */
 export class RescueOrchestrator {
@@ -141,16 +157,11 @@ export class RescueOrchestrator {
 
   private voucherWarning(info: DisruptionInfo) {
     const a = info.assessment;
-    const us = a.packs.find((p) => p.pack === "us_dot" && p.doNot.length);
-    const first = us ?? a.packs.find((p) => p.doNot.length);
-    const offered = info.facts?.offeredVoucher;
-    const action = a.packs.flatMap((p) => p.actions)[0] ?? "";
     this.d.timeline.append({
       tripId: info.tripId,
       type: "voucher_warning",
-      title: first?.doNot[0] ?? "Don't accept a voucher if you want cash",
-      detail: `${offered ? "The airline offered a voucher. " : ""}${action}`.trim(),
-      data: { packs: a.packs.map((p) => p.pack), offeredVoucher: offered ?? false },
+      ...voucherWarningCopy(a, info.facts),
+      data: { packs: a.packs.map((p) => p.pack), offeredVoucher: info.facts?.offeredVoucher ?? false },
     });
   }
 
