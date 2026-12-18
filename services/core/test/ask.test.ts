@@ -754,3 +754,36 @@ describe("review: rate limits fail closed on bad config", () => {
     expect(loadConfig({ ASK_LIVE_PER_MINUTE: "5" }).askLivePerMinute).toBe(5);
   });
 });
+
+describe("review on PR #25", () => {
+  test("a request cancelled before the provider call gives its live slot back", async () => {
+    let calls = 0;
+    const prov = fakeProvider('root = Answer("Keep your cash refund", [w])\nw = DoNotAccept("voucher")');
+    const counting = (async (...a: Parameters<typeof fetch>) => {
+      calls++;
+      return prov(...a);
+    }) as typeof fetch;
+    const c = setup({ cfg: { ...LIVE, askLivePerMinute: 1 }, askFetch: counting });
+    await cancelled(c);
+    const res = await c.post(`/trips/${TRIP}/ask`, { question: "Should I take this voucher?" });
+    await res.body!.cancel();
+    await new Promise((r) => setTimeout(r, 50));
+    const next = await ask(c, "Should I take this voucher?");
+    expect(next.events.at(-1)!.data).toMatchObject({ mode: "live" });
+    expect(calls).toBe(1);
+  });
+
+  test("a traveler who already left does not start the hotel lookup", async () => {
+    const c = setup();
+    await seed(c);
+    let lookups = 0;
+    c.app.services.merchant.hotelsNear = async () => {
+      lookups++;
+      throw new Error("merchant down");
+    };
+    const gone = AbortSignal.abort();
+    const f = (await buildAskFacts(c.app.services, TRIP, { signal: gone }))!;
+    expect(f.hotels).toEqual([]);
+    expect(lookups).toBe(0);
+  });
+});

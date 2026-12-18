@@ -102,9 +102,10 @@ function bounded<T>(work: Promise<T>, fallback: T, ms: number, signal?: AbortSig
     };
     const stop = () => finish(fallback);
     const timer = setTimeout(stop, ms);
+    // Handlers first: a lookup that fails after we stopped waiting must not become an unhandled rejection.
+    work.then(finish, stop);
     if (signal?.aborted) return stop();
     signal?.addEventListener("abort", stop, { once: true });
-    work.then(finish, stop);
   });
 }
 
@@ -118,6 +119,7 @@ async function hotelFacts(
   night: string,
   o: AskFactsOptions,
 ): Promise<AskHotel[]> {
+  if (o.signal?.aborted) return [];
   const lookup = s.merchant.hotelsNear(origin, night, nextDay(night));
   const offers = await bounded(lookup, [], o.hotelTimeoutMs ?? HOTEL_LOOKUP_MS, o.signal);
   const best = new Map<string, Offer>();
