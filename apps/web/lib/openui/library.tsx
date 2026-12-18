@@ -12,6 +12,7 @@ import {
   evidenceChecklistProps,
   flightStatusProps,
   hotelOptionsProps,
+  inHostOrder,
   noteProps,
   rightsCardProps,
   spendMeterProps,
@@ -107,9 +108,7 @@ const RightsCard = defineComponent({
   component: function RightsCardView({ props }) {
     const rights = useFacts()?.rights;
     if (!rights) return null;
-    const packs = props.packIds
-      .map((id) => rights.packs.find((p) => p.pack === id))
-      .filter((p): p is NonNullable<typeof p> => !!p);
+    const packs = inHostOrder(rights.packs, props.packIds, (p) => p.pack);
     if (!packs.length) return null;
     return <RightsPanel assessment={{ ...rights, packs }} />;
   },
@@ -134,9 +133,8 @@ const HotelOptions = defineComponent({
     const facts = useFacts();
     const trigger = useTriggerAction();
     if (!facts) return null;
-    const hotels = props.hotelIds
-      .map((id) => facts.hotels.find((h) => h.id === id))
-      .filter((h): h is NonNullable<typeof h> => !!h);
+    // The model picks which hotels to show; Layover's own ranking decides their order.
+    const hotels = inHostOrder(facts.hotels, props.hotelIds, (h) => h.id);
     const tonight = facts.tonight;
     return (
       <Card aria-label="Hotels near the airport">

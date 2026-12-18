@@ -46,14 +46,26 @@ const digestOf = (facts: AskFacts) => createHash("sha256").update(JSON.stringify
 /** Splits a program into lines (newlines kept) so the screen streams in statement by statement. */
 const pieces = (program: string) => program.split(/(?<=\n)/);
 
-function rateLimiter(perMinute: number) {
+interface RateLimiter {
+  /** Takes one slot for `key`; false when the minute's slots are used up. */
+  take(key: string): boolean;
+  /** Gives back the newest slot, for work that was reserved but never started. */
+  giveBack(key: string): void;
+}
+
+function rateLimiter(perMinute: number): RateLimiter {
   const hits = new Map<string, number[]>();
-  return (key: string) => {
-    const now = Date.now();
-    const recent = (hits.get(key) ?? []).filter((t) => now - t < MINUTE_MS);
-    if (recent.length >= perMinute) return false;
-    hits.set(key, [...recent, now]);
-    return true;
+  return {
+    take(key) {
+      const now = Date.now();
+      const recent = (hits.get(key) ?? []).filter((t) => now - t < MINUTE_MS);
+      if (recent.length >= perMinute) return false;
+      hits.set(key, [...recent, now]);
+      return true;
+    },
+    giveBack(key) {
+      hits.set(key, (hits.get(key) ?? []).slice(0, -1));
+    },
   };
 }
 
@@ -106,31 +118,47 @@ async function streamLive(
     : { mode: "replay", intent, program: fallback, fallback: "invalid_output", errors: [...check.errors] };
 }
 
+/** Every live provider call shares one budget, whichever trip asks (the per-trip limit alone does not cap it). */
+const ALL_TRIPS = "*";
+
 export function mountAsk(app: Hono, s: Services, deps: AskDeps = {}) {
   const allow = rateLimiter(s.cfg.askPerMinute);
-  const live = s.cfg.askMode === "live" && !!s.cfg.thesysApiKey && !!s.cfg.modelName;
+  const allowLive = rateLimiter(s.cfg.askLivePerMinute);
+  const liveConfigured = s.cfg.askMode === "live" && !!s.cfg.thesysApiKey && !!s.cfg.modelName;
 
   app.post("/trips/:id/ask", async (c) => {
     const id = c.req.param("id");
     const { question } = AskBody.parse(await c.req.json().catch(() => ({})));
     if (!s.trips.get(id)) return c.json({ error: "not_found" }, 404);
-    if (!allow(id)) return c.json({ error: "rate_limited", hint: "Too many questions. Wait a minute." }, 429);
-    const facts = await buildAskFacts(s, id);
+    if (!allow.take(id))
+      return c.json({ error: "rate_limited", hint: "Too many questions. Wait a minute." }, 429);
+    const facts = await buildAskFacts(s, id, { signal: c.req.raw.signal });
     if (!facts) return c.json({ error: "not_found" }, 404);
     const intent = classifyIntent(question);
     const digest = digestOf(facts);
+    const capped = liveConfigured && !allowLive.take(ALL_TRIPS);
+    const live = liveConfigured && !capped;
     c.header("X-Facts-Digest", digest);
     c.header("X-Mode", live ? "live" : "replay");
     return streamSSE(c, async (stream) => {
+      // Registered before the first write: a traveler who leaves during it must not start a provider call.
+      const upstream = new AbortController();
+      stream.onAbort(() => upstream.abort());
       const mode = live ? "live" : "replay";
       await stream.writeSSE({ event: "facts", data: JSON.stringify({ facts, digest, mode }) });
+      if (stream.aborted || upstream.signal.aborted) {
+        // No provider call will start, so the shared live slot goes back for the next traveler.
+        if (live) allowLive.giveBack(ALL_TRIPS);
+        return;
+      }
       let done: Done;
       if (live) {
-        const upstream = new AbortController();
-        stream.onAbort(() => upstream.abort());
         done = await streamLive(stream, s, deps, question, intent, facts, upstream.signal);
       } else {
-        done = { mode: "replay", intent, program: replayProgram(intent, facts) };
+        const program = replayProgram(intent, facts);
+        done = capped
+          ? { mode: "replay", intent, program, fallback: "provider_unavailable" }
+          : { mode: "replay", intent, program };
         await streamReplay(stream, done.program, s.cfg.askDelayMs);
       }
       if (!stream.aborted) await stream.writeSSE({ event: "done", data: JSON.stringify(done) });

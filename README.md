@@ -64,7 +64,7 @@ Built for the **OpenUI "Burn The Chat" buildathon (Application track)**. The tri
 - The program carries **ids only** (a flight id, `eu261`, a hotel id). Each component looks up its figures in facts that core computed with the existing code: `assess()` and `needsVoucherWarning` (rights engine), `rankOptions` (rescue ranking), the claim pack, and the session budget. Amounts come only from the rights assessment and the merchant, and VERIFY amounts still say "up to".
 - The model receives **no amounts, names, booking references or airline text**. The traveler's question goes inside `<untrusted>`.
 - Generated screens have **no book or pay button**. The only two actions navigate: `@OpenTonight` scrolls to the fixed Tonight card (where the existing, policy-gated confirm button lives) and `@OpenClaim` opens the claim screen. Claims are **drafted, never filed**.
-- The server checks every program with `createParser` and then **fails closed**. It rejects unknown components, unknown ids, unoffered actions (including `@ToAssistant`, `@OpenUrl` and lists of steps), queries, mutations, state, digits or links in model text, more than 5 blocks and programs over 12,000 characters. A rejected program or a provider error is replaced by a **code-built program** showing the same facts, labelled "Replay layout (model output rejected)" or "(model unavailable)".
+- The server checks every program with `createParser` and then **fails closed**. It rejects unknown components, unknown ids, unoffered actions (including `@ToAssistant`, `@OpenUrl` and lists of steps), queries, mutations, state, any title or note that is not one of the host's own sentences for these facts, more than 5 blocks and programs over 12,000 characters. A rejected program or a provider error is replaced by a **code-built program** showing the same facts, labelled "Replay layout (model output rejected)" or "(model unavailable)".
 - In live mode the browser shows "Building your answer…" and renders the program only after the server has validated it, so unchecked model text never reaches the screen.
 - The screen always shows which mode produced it: "Generated live" or "Replay layout · no model".
 
@@ -79,12 +79,13 @@ Built for the **OpenUI "Burn The Chat" buildathon (Application track)**. The tri
 ```bash
 pnpm dev:offline     # replay mode, no key: open a trip, Load demo trip, Protect, Cancel flight, then use the Ask chips
 ```
-Live mode: set `THESYS_API_KEY` and `MODEL_NAME` in `.env`, plus `MODEL_BASE_URL` (default `https://api.thesys.dev/v1`), then run `pnpm dev`. The key stays on the core server. `ASK_MODE=replay` forces replay. `ASK_PER_MINUTE` (default 12) limits asks per trip.
+Live mode: set `THESYS_API_KEY` and `MODEL_NAME` in `.env`, plus `MODEL_BASE_URL` (default `https://api.thesys.dev/v1`), then run `pnpm dev`. The key stays on the core server. `ASK_MODE=replay` forces replay. `ASK_PER_MINUTE` (default 12) limits asks per trip. `ASK_LIVE_PER_MINUTE` (default 30) caps live provider calls across all trips; past it, Ask answers in replay and says so. `MODEL_BASE_URL` must be HTTPS, and redirects are refused, so the key never travels in clear text.
 
 **Limits.**
 - **Live generation has not been run against Thesys yet.** It is tested only with a fake provider. Until a live run is recorded, the demo uses replay mode and says so on screen.
 - Replay mode chooses the screen with a keyword match on the question, not a model. Odd phrasing falls back to an overview screen.
 - The demo trip departs Frankfurt, so the voucher answer shows the EU261 warning, not the US DOT one. A US flight shows the US DOT cash-refund warning from the same code.
+- The model only picks and orders blocks. Titles and notes must be sentences the host itself wrote for these facts, so the model cannot state an amount, even in words.
 - Hotel options are the mock merchant's offers near the departure airport. In real-data mode with no bookable merchant offers, the list is empty.
 
 ## What is proven

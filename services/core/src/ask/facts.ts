@@ -2,6 +2,7 @@ import {
   AIRPORTS,
   type Flight,
   type NoticeFacts,
+  type Offer,
   type RightsAssessment,
   type TimelineEvent,
   type Trip,
@@ -11,6 +12,7 @@ import {
   CLAIM_ID,
   EVIDENCE_ID,
   WARNING_ID,
+  type AskBudget,
   type AskClaim,
   type AskEvidence,
   type AskFacts,
@@ -58,10 +60,18 @@ function flightFact(f: Flight): AskFlight {
   };
 }
 
-/** The same assessment GET /trips/:id returns: the latest rights_assessed event. */
-function latestRights(events: TimelineEvent[]): RightsAssessment | null {
-  const data = lastOf(events, "rights_assessed")?.data as { assessment?: RightsAssessment } | undefined;
-  return data?.assessment ?? null;
+/**
+ * The latest assessment for the flight Ask shows. Another flight's assessment never stands in for it:
+ * until this flight's is ready there are no rights, warning or evidence to show.
+ */
+function rightsFor(events: TimelineEvent[], flightId: string | undefined): RightsAssessment | null {
+  if (!flightId) return null;
+  for (const e of [...events].reverse()) {
+    if (e.type !== "rights_assessed") continue;
+    const assessment = (e.data as { assessment?: RightsAssessment } | undefined)?.assessment;
+    if (assessment?.flightId === flightId) return assessment;
+  }
+  return null;
 }
 
 /** needsVoucherWarning decides; the wording is the rescue's own, so it matches the DoNot banner. */
@@ -71,17 +81,65 @@ function warningFact(rights: RightsAssessment | null, notice: NoticeFacts | null
   return { id: WARNING_ID, text: copy.title, detail: copy.detail };
 }
 
-/** The rescue's own ranking (refundable only, best score first) of the merchant's offers near the airport. */
-async function hotelFacts(s: Services, origin: string, night: string): Promise<AskHotel[]> {
-  const offers = await s.merchant.hotelsNear(origin, night, nextDay(night)).catch(() => []);
-  return rankOptions(offers).map((o) => ({
-    id: o.hotelId,
-    name: o.hotelName,
-    distanceKm: o.distanceKm ?? null,
-    rating: o.rating ?? null,
-    price: o.price,
-    refundable: o.refundable,
+/** How many hotels Ask lists, and how long it waits for the merchant before answering without them. */
+const HOTEL_COUNT = 3;
+export const HOTEL_LOOKUP_MS = 2_500;
+
+export interface AskFactsOptions {
+  /** Deadline for the optional hotel lookup; on timeout Ask answers with no hotels. */
+  hotelTimeoutMs?: number;
+  /** The traveler left: stop waiting for the hotel lookup. */
+  signal?: AbortSignal;
+}
+
+/** Resolves with `fallback` when `work` takes longer than `ms`, fails, or `signal` aborts first. */
+function bounded<T>(work: Promise<T>, fallback: T, ms: number, signal?: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve) => {
+    const finish = (value: T) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      resolve(value);
+    };
+    const stop = () => finish(fallback);
+    const timer = setTimeout(stop, ms);
+    // Handlers first: a lookup that fails after we stopped waiting must not become an unhandled rejection.
+    work.then(finish, stop);
+    if (signal?.aborted) return stop();
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
+/**
+ * The rescue's own ranking (refundable only, best score first) of the merchant's offers near the airport,
+ * one rate per hotel: the merchant sends one offer per room class, and Ask shows hotels, not rooms.
+ */
+async function hotelFacts(
+  s: Services,
+  origin: string,
+  night: string,
+  o: AskFactsOptions,
+): Promise<AskHotel[]> {
+  if (o.signal?.aborted) return [];
+  const lookup = s.merchant.hotelsNear(origin, night, nextDay(night));
+  const offers = await bounded(lookup, [], o.hotelTimeoutMs ?? HOTEL_LOOKUP_MS, o.signal);
+  const best = new Map<string, Offer>();
+  for (const offer of rankOptions(offers, offers.length)) {
+    if (!best.has(offer.hotelId)) best.set(offer.hotelId, offer);
+  }
+  return [...best.values()].slice(0, HOTEL_COUNT).map((offer) => ({
+    id: offer.hotelId,
+    name: offer.hotelName,
+    distanceKm: offer.distanceKm ?? null,
+    rating: offer.rating ?? null,
+    price: offer.price,
+    refundable: offer.refundable,
   }));
+}
+
+/** The trip page shows the fixed Tonight card only in the protected dashboard's rescue view. */
+function tonightCardShown(trip: Trip, s: Services, disruption: TimelineEvent | undefined): boolean {
+  const isProtected = trip.status === "protected" || s.sessions.current(trip.id)?.status === "active";
+  return !!disruption && isProtected;
 }
 
 function tonightFact(
@@ -96,7 +154,7 @@ function tonightFact(
   return {
     origin: flight.from,
     night: data?.nightDate ?? localDate(flight.schedDepUtc, tz),
-    card: !!disruption,
+    card: tonightCardShown(trip, s, disruption),
     booked: lastOf(events, "rescue_booked")?.title ?? null,
     pendingHotelId: s.rescue.pendingFor(trip.id)?.options[0]?.hotelId ?? null,
   };
@@ -125,27 +183,36 @@ function evidenceFact(rights: RightsAssessment | null, claim: AskClaim | null): 
   };
 }
 
-export async function buildAskFacts(s: Services, tripId: string): Promise<AskFacts | null> {
+export async function buildAskFacts(
+  s: Services,
+  tripId: string,
+  options: AskFactsOptions = {},
+): Promise<AskFacts | null> {
   const trip = s.trips.get(tripId);
   if (!trip) return null;
   const events = s.timeline.list(tripId);
   const disruption = lastOf(events, "disruption");
   const disrupted = (disruption?.data as DisruptionData | undefined)?.flightId;
   const flight = trip.flights.find((f) => f.id === disrupted) ?? trip.flights[0];
-  const rights = latestRights(events);
+  const rights = rightsFor(events, flight?.id);
   const notice = (disruption?.data as DisruptionData | undefined)?.facts ?? null;
   const tonight = flight ? tonightFact(s, trip, flight, events, disruption) : null;
   const claim = claimFact(s, tripId);
+  // The limit and the spend are read together, before any await, as GET /trips/:id/session does.
   const session = s.sessions.current(tripId);
+  const budget: AskBudget | null = session
+    ? { id: BUDGET_ID, session, spent: s.sessions.spentTotal(tripId) }
+    : null;
+  const hotels = tonight ? await hotelFacts(s, tonight.origin, tonight.night, options) : [];
   return {
     tripId,
     flight: flight ? flightFact(flight) : null,
     rights,
     warning: warningFact(rights, notice),
-    hotels: tonight ? await hotelFacts(s, tonight.origin, tonight.night) : [],
+    hotels,
     tonight,
     claim,
     evidence: evidenceFact(rights, claim),
-    budget: session ? { id: BUDGET_ID, session, spent: s.sessions.spentTotal(tripId) } : null,
+    budget,
   };
 }
