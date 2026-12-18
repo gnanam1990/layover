@@ -37,6 +37,8 @@ export interface Config {
   /** Pause between streamed pieces of a replay program, so the screen visibly streams in. */
   askDelayMs: number;
   askPerMinute: number;
+  /** Live provider calls per minute across every trip; past it Ask answers in replay, labelled. */
+  askLivePerMinute: number;
 }
 
 const originOf = (u: string) => {
@@ -45,6 +47,12 @@ const originOf = (u: string) => {
   } catch {
     return "";
   }
+};
+
+/** A limit from the environment; a typo must not become NaN, which would switch the limit off. */
+const positiveInt = (raw: string | undefined, fallback: number) => {
+  const n = Number(raw);
+  return raw !== undefined && Number.isInteger(n) && n > 0 ? n : fallback;
 };
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -90,7 +98,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     modelName: env.MODEL_NAME || "",
     modelTimeoutMs: Number(env.MODEL_TIMEOUT_MS ?? 15000),
     askDelayMs: Number(env.ASK_DELAY_MS ?? 60),
-    askPerMinute: Number(env.ASK_PER_MINUTE ?? 12),
+    askPerMinute: positiveInt(env.ASK_PER_MINUTE, 12),
+    askLivePerMinute: positiveInt(env.ASK_LIVE_PER_MINUTE, 30),
   };
 }
 

@@ -16,21 +16,47 @@ export interface LiveOptions {
   signal?: AbortSignal;
 }
 
+/** Program text the model may send (the validator caps the program itself at MAX_PROGRAM_CHARS). */
 const MAX_STREAM_CHARS = MAX_PROGRAM_CHARS * 2;
+/** Raw bytes the provider may send, metadata and unfinished lines included, before anything is parsed. */
+export const MAX_RAW_BYTES = 512 * 1024;
 
 export class ProviderError extends Error {}
 
-function deltaOf(line: string): string | null {
-  if (!line.startsWith("data:")) return null;
+type StreamEvent = { kind: "text"; text: string } | { kind: "done" } | { kind: "skip" };
+
+interface ProviderPayload {
+  error?: unknown;
+  choices?: { delta?: { content?: unknown } }[];
+}
+
+function eventOf(line: string): StreamEvent {
+  if (!line.startsWith("data:")) return { kind: "skip" };
   const payload = line.slice(5).trim();
-  if (!payload || payload === "[DONE]") return null;
+  if (payload === "[DONE]") return { kind: "done" };
+  if (!payload) return { kind: "skip" };
+  let json: ProviderPayload;
   try {
-    const json = JSON.parse(payload) as { choices?: { delta?: { content?: unknown } }[] };
-    const content = json.choices?.[0]?.delta?.content;
-    return typeof content === "string" ? content : null;
+    json = JSON.parse(payload) as ProviderPayload;
   } catch {
     throw new ProviderError("provider sent a malformed stream event");
   }
+  if (json.error !== undefined && json.error !== null)
+    throw new ProviderError("provider sent an error event");
+  const content = json.choices?.[0]?.delta?.content;
+  return typeof content === "string" ? { kind: "text", text: content } : { kind: "skip" };
+}
+
+/** The bearer token and the traveler's question only ever travel over HTTPS. */
+function endpointOf(baseUrl: string): string {
+  let url: URL;
+  try {
+    url = new URL(`${baseUrl.replace(/\/$/, "")}/chat/completions`);
+  } catch {
+    throw new ProviderError("provider endpoint is not a valid URL");
+  }
+  if (url.protocol !== "https:") throw new ProviderError("provider endpoint must use https");
+  return url.toString();
 }
 
 export async function* streamCompletion(
@@ -38,7 +64,8 @@ export async function* streamCompletion(
   system: string,
   user: string,
 ): AsyncGenerator<string> {
-  const res = await o.fetch(`${o.baseUrl.replace(/\/$/, "")}/chat/completions`, {
+  const endpoint = endpointOf(o.baseUrl);
+  const res = await o.fetch(endpoint, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${o.apiKey}` },
     body: JSON.stringify({
@@ -49,36 +76,52 @@ export async function* streamCompletion(
         { role: "user", content: user },
       ],
     }),
+    // A redirect would resend the bearer token to a host nobody checked.
+    redirect: "error",
     signal: o.signal
       ? AbortSignal.any([AbortSignal.timeout(o.timeoutMs), o.signal])
       : AbortSignal.timeout(o.timeoutMs),
   });
-  if (!res.ok || !res.body) throw new ProviderError(`provider status ${res.status}`);
-  const reader = res.body.getReader();
+  if (!res.ok) {
+    // Close the body we will not read; the HTTP error is what the caller sees, even if this fails.
+    await res.body?.cancel().catch(() => undefined);
+    throw new ProviderError(`provider status ${res.status}`);
+  }
+  if (!res.body) throw new ProviderError(`provider status ${res.status}`);
+  yield* readStream(res.body);
+}
+
+async function* readStream(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let rawBytes = 0;
   let total = 0;
-  let finished = false;
+  let atEof = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      rawBytes += value?.byteLength ?? 0;
+      if (rawBytes > MAX_RAW_BYTES) throw new ProviderError("provider response too large");
       buffer += decoder.decode(value, { stream: !done });
       const lines = buffer.split("\n");
       buffer = done ? "" : (lines.pop() ?? "");
       for (const line of lines) {
-        const piece = deltaOf(line.trim());
-        if (!piece) continue;
-        total += piece.length;
+        const event = eventOf(line.trim());
+        if (event.kind === "done") return;
+        if (event.kind !== "text" || !event.text) continue;
+        total += event.text.length;
         if (total > MAX_STREAM_CHARS) throw new ProviderError("provider response too large");
-        yield piece;
+        yield event.text;
       }
       if (done) {
-        finished = true;
-        return;
+        atEof = true;
+        // Without the completion marker the program may be a cut-off prefix that still parses.
+        throw new ProviderError("provider stream ended early");
       }
     }
   } finally {
-    // Stopping early (caller break, error, oversize) closes the upstream stream so it stops spending tokens.
-    if (!finished) await reader.cancel().catch(() => undefined);
+    // Stopping before EOF (caller break, error, oversize, completion marker) closes the upstream stream.
+    if (!atEof) await reader.cancel().catch(() => undefined);
   }
 }

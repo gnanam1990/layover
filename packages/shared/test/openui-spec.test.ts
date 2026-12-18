@@ -12,6 +12,7 @@ import {
   rightsCardProps,
   spendMeterProps,
 } from "../src/openui/spec";
+import { inHostOrder } from "../src/openui/order";
 
 const cases = [
   {
@@ -68,5 +69,13 @@ describe("OpenUI ask spec", () => {
     const schema = JSON.stringify(askSpec.toJSONSchema());
     expect(schema).toContain("Answer");
     expect(schema).toContain("HotelOptions");
+  });
+});
+
+describe("inHostOrder (review: the host keeps its own ranking)", () => {
+  test("keeps the host's order and drops unknown ids, whatever order the model asked for", () => {
+    const hotels = [{ id: "a" }, { id: "b" }, { id: "c" }];
+    expect(inHostOrder(hotels, ["c", "a"], (h) => h.id).map((h) => h.id)).toEqual(["a", "c"]);
+    expect(inHostOrder(hotels, ["b", "zz"], (h) => h.id).map((h) => h.id)).toEqual(["b"]);
   });
 });

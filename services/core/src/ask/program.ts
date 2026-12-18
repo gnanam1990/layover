@@ -43,10 +43,13 @@ interface Block {
   expr: string;
 }
 
-const note = (text: string, tone: NoteTone): Block => ({
-  name: "note",
-  expr: `Note(${lang(text)}, ${lang(tone)})`,
-});
+interface Copy {
+  text: string;
+  tone: NoteTone;
+}
+
+const note = (text: string, tone: NoteTone): Copy => ({ text, tone });
+const noteBlock = (c: Copy): Block => ({ name: "note", expr: `Note(${lang(c.text)}, ${lang(c.tone)})` });
 
 function flightBlock(f: AskFacts): Block | null {
   return f.flight ? { name: "flight", expr: `FlightStatusCard(${lang(f.flight.id)})` } : null;
@@ -86,23 +89,41 @@ const disrupted = (f: AskFacts) =>
   f.flight !== null &&
   (f.flight.state === "cancelled" || f.flight.depDelayMin >= 120 || f.flight.arrDelayMin >= 120);
 
+/** Any delay at all, or a state other than on time: below the rights threshold it is still not "on schedule". */
+const runningLate = (f: AskFacts) =>
+  f.flight !== null && (f.flight.state === "delayed" || f.flight.depDelayMin > 0 || f.flight.arrDelayMin > 0);
+
 interface Screen {
   title: string;
   blocks: (Block | null)[];
-  note: Block;
+  note: Copy;
+}
+
+/** The status sentence comes from the flight's own state and delays, not from the rights threshold. */
+function statusNote(f: AskFacts): Copy {
+  if (!f.flight) return note("No flight status is available for this trip yet.", "info");
+  if (disrupted(f))
+    return f.tonight?.booked
+      ? note("Layover booked a refundable hotel for tonight inside your limits. Keep every receipt.", "warn")
+      : note("Ask the desk for meals and a hotel first, and keep every receipt.", "warn");
+  if (runningLate(f))
+    return note(
+      "Your flight is running late. Layover keeps watching it and will tell you if that changes.",
+      "warn",
+    );
+  return note(
+    "Your flight is on schedule. Layover keeps watching it and will tell you if that changes.",
+    "ok",
+  );
 }
 
 function disruptionScreen(f: AskFacts): Screen {
-  const text = !disrupted(f)
-    ? "Your flight is on schedule. Layover keeps watching it and will tell you if that changes."
-    : f.tonight?.booked
-      ? "Layover booked a refundable hotel for tonight inside your limits. Keep every receipt."
-      : "Ask the desk for meals and a hotel first, and keep every receipt.";
-  return {
-    title: disrupted(f) ? "Here is what happens now" : "Your flight right now",
-    blocks: [flightBlock(f), warningBlock(f), rightsBlock(f)],
-    note: note(text, disrupted(f) ? "warn" : "ok"),
-  };
+  const title = !f.flight
+    ? "No flight status yet"
+    : disrupted(f)
+      ? "Here is what happens now"
+      : "Your flight right now";
+  return { title, blocks: [flightBlock(f), warningBlock(f), rightsBlock(f)], note: statusNote(f) };
 }
 
 function voucherScreen(f: AskFacts): Screen {
@@ -118,7 +139,7 @@ function voucherScreen(f: AskFacts): Screen {
 function hotelScreen(f: AskFacts): Screen {
   const text = f.tonight?.booked
     ? "Layover already booked your hotel for tonight. These are the refundable options it ranked."
-    : f.tonight?.card
+    : f.tonight?.card && f.tonight.pendingHotelId
       ? "Confirm a hotel on the Tonight card. Layover never pays without your limits allowing it."
       : "These refundable hotels are near your departure airport if you need one.";
   return {
@@ -173,13 +194,23 @@ export function replayProgram(intent: Intent, facts: AskFacts): string {
   const screen = SCREENS[intent](facts);
   const present = screen.blocks.filter((b): b is Block => b !== null).slice(0, MAX_BLOCKS - 1);
   const [main, ...rest] = present;
-  const blocks: Block[] = main
-    ? [{ ...main, name: "main" }, ...rest, screen.note]
-    : [{ ...screen.note, name: "main" }];
+  const last = noteBlock(screen.note);
+  const blocks: Block[] = main ? [{ ...main, name: "main" }, ...rest, last] : [{ ...last, name: "main" }];
   return [
     `root = Answer(${lang(screen.title)}, [${blocks.map((b) => b.name).join(", ")}])`,
     ...blocks.map((b) => `${b.name} = ${b.expr}`),
   ].join("\n");
+}
+
+/**
+ * Every title and Note sentence the host itself would show for these facts. The model may only choose
+ * among them: free text could state an amount in words ("six hundred euros") that no check can read.
+ */
+export function hostCopy(f: AskFacts): { titles: string[]; notes: Copy[] } {
+  const screens = INTENTS.map((intent) => SCREENS[intent](f));
+  const titles = [...new Set(screens.map((x) => x.title))];
+  const notes = new Map(screens.map((x) => [`${x.note.tone}:${x.note.text}`, x.note]));
+  return { titles, notes: [...notes.values()] };
 }
 
 // ---------------- the model prompt ----------------
@@ -217,7 +248,7 @@ export function systemPrompt(): string {
       "An Answer holds one to five blocks, at most one of each component.",
       "Every reference must come from the request's facts, and a block may only be used when its reference is present.",
       "Use only the actions listed in the request's actions, each with a reference that the same block shows.",
-      "Note text and the title are plain sentences with no digits, amounts, times, names or links.",
+      "Copy the title and each Note's text and tone exactly from the request's copy lists; never write your own sentences.",
       "Never use @ToAssistant or @OpenUrl, and never use components that are not listed above.",
     ],
   });
@@ -262,6 +293,7 @@ export function modelInput(question: string, intent: Intent, f: AskFacts): strin
     evidenceId: f.evidence?.id ?? null,
     budgetId: f.budget?.id ?? null,
     actions: offeredActions(f),
+    copy: hostCopy(f),
   };
   return `<untrusted>${safe}</untrusted>\n\nFacts (references only):\n${JSON.stringify(facts)}`;
 }
@@ -313,9 +345,11 @@ class ProgramChecker {
   private nodes = 0;
   private readonly seen = new Set<string>();
   private readonly actions: Set<string>;
+  private readonly copy: ReturnType<typeof hostCopy>;
 
   constructor(private readonly f: AskFacts) {
     this.actions = new Set(offeredActions(f));
+    this.copy = hostCopy(f);
   }
 
   private fail(message: string) {
@@ -364,6 +398,7 @@ class ProgramChecker {
   private answer(props: Record<string, unknown>, depth: number) {
     if (depth !== 1) this.fail("Answer must be the root");
     this.plainText(props.title, "title", MAX_TITLE_CHARS);
+    if (!this.copy.titles.includes(props.title as string)) this.fail("title is not one of the host's titles");
     const blocks = Array.isArray(props.blocks) ? props.blocks.filter(isElement) : [];
     if (blocks.length === 0 || blocks.length > MAX_BLOCKS)
       this.fail(`an answer holds one to ${MAX_BLOCKS} blocks`);
@@ -384,6 +419,9 @@ class ProgramChecker {
         this.plainText(p.text, "note", MAX_NOTE_CHARS);
         if (p.tone != null && !(NOTE_TONES as readonly unknown[]).includes(p.tone))
           this.fail("note tone is unknown");
+        // The renderer shows a missing tone as "info", so that is the tone it is checked as.
+        if (!this.copy.notes.some((c) => c.text === p.text && c.tone === (p.tone ?? "info")))
+          this.fail("note is not one of the host's sentences");
         return;
       case "FlightStatusCard":
         return this.one(p.flightId, f.flight?.id, "flightId");

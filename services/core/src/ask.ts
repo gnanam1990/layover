@@ -106,31 +106,42 @@ async function streamLive(
     : { mode: "replay", intent, program: fallback, fallback: "invalid_output", errors: [...check.errors] };
 }
 
+/** Every live provider call shares one budget, whichever trip asks (the per-trip limit alone does not cap it). */
+const ALL_TRIPS = "*";
+
 export function mountAsk(app: Hono, s: Services, deps: AskDeps = {}) {
   const allow = rateLimiter(s.cfg.askPerMinute);
-  const live = s.cfg.askMode === "live" && !!s.cfg.thesysApiKey && !!s.cfg.modelName;
+  const allowLive = rateLimiter(s.cfg.askLivePerMinute);
+  const liveConfigured = s.cfg.askMode === "live" && !!s.cfg.thesysApiKey && !!s.cfg.modelName;
 
   app.post("/trips/:id/ask", async (c) => {
     const id = c.req.param("id");
     const { question } = AskBody.parse(await c.req.json().catch(() => ({})));
     if (!s.trips.get(id)) return c.json({ error: "not_found" }, 404);
     if (!allow(id)) return c.json({ error: "rate_limited", hint: "Too many questions. Wait a minute." }, 429);
-    const facts = await buildAskFacts(s, id);
+    const facts = await buildAskFacts(s, id, { signal: c.req.raw.signal });
     if (!facts) return c.json({ error: "not_found" }, 404);
     const intent = classifyIntent(question);
     const digest = digestOf(facts);
+    const capped = liveConfigured && !allowLive(ALL_TRIPS);
+    const live = liveConfigured && !capped;
     c.header("X-Facts-Digest", digest);
     c.header("X-Mode", live ? "live" : "replay");
     return streamSSE(c, async (stream) => {
+      // Registered before the first write: a traveler who leaves during it must not start a provider call.
+      const upstream = new AbortController();
+      stream.onAbort(() => upstream.abort());
       const mode = live ? "live" : "replay";
       await stream.writeSSE({ event: "facts", data: JSON.stringify({ facts, digest, mode }) });
+      if (stream.aborted || upstream.signal.aborted) return;
       let done: Done;
       if (live) {
-        const upstream = new AbortController();
-        stream.onAbort(() => upstream.abort());
         done = await streamLive(stream, s, deps, question, intent, facts, upstream.signal);
       } else {
-        done = { mode: "replay", intent, program: replayProgram(intent, facts) };
+        const program = replayProgram(intent, facts);
+        done = capped
+          ? { mode: "replay", intent, program, fallback: "provider_unavailable" }
+          : { mode: "replay", intent, program };
         await streamReplay(stream, done.program, s.cfg.askDelayMs);
       }
       if (!stream.aborted) await stream.writeSSE({ event: "done", data: JSON.stringify(done) });

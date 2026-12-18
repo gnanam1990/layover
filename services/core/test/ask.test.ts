@@ -11,7 +11,7 @@ import { streamCompletion } from "../src/ask/live";
 import { rankOptions } from "../src/rescue/options";
 import { fixedClock } from "./helpers";
 import type { ChainVerifier } from "../src/chain/verify";
-import type { Config } from "../src/config";
+import { loadConfig, type Config } from "../src/config";
 
 const TOKEN = "t0k";
 const ORIGIN = "https://merchant.test";
@@ -228,15 +228,16 @@ describe("program validator (fails closed)", () => {
     await cancelled(c);
     const f = await facts(c);
     const hotel = f.hotels[0]!.id;
-    const p = base(
-      "n, w, r, h",
-      [
-        'n = Note("Ask the desk for a hotel before you pay for one.", "warn")',
+    // Title and note are host sentences for these facts; the model only picks and orders them.
+    const p = [
+      'root = Answer("Places to stay near the airport", [n, w, r, h])',
+      ...[
+        'n = Note("Layover booked a refundable hotel for tonight inside your limits. Keep every receipt.", "warn")',
         'w = DoNotAccept("voucher")',
         'r = RightsCard(["eu261"])',
         `h = HotelOptions(["${hotel}"], @OpenTonight("${hotel}"))`,
-      ].join("\n"),
-    );
+      ],
+    ].join("\n");
     expect(validateProgram(p, f)).toEqual({ ok: true, errors: [] });
   });
 
@@ -334,7 +335,7 @@ describe("POST /trips/:id/ask", () => {
   test("live mode streams the provider's program when it validates", async () => {
     const seen: { body?: Record<string, unknown>; auth?: string } = {};
     const program =
-      'root = Answer("Keep your cash refund", [w, n])\nw = DoNotAccept("voucher")\nn = Note("Ask for the refund in writing.", "warn")';
+      'root = Answer("Keep your cash refund", [w, n])\nw = DoNotAccept("voucher")\nn = Note("A voucher can replace the cash you are owed. Ask for the refund in writing.", "warn")';
     const c = setup({ cfg: LIVE, askFetch: fakeProvider(program, seen) });
     await cancelled(c);
     const { events } = await ask(c, "Should I take this voucher?");
@@ -433,5 +434,323 @@ describe("live provider client", () => {
     controller.abort();
     expect(seen.signal?.aborted).toBe(true);
     await gen.return(undefined);
+  });
+});
+
+// ---------------- review findings on PR #24 ----------------
+
+/** A provider body sent once, then closed; records whether the reader cancelled it. */
+function onceBody(body: string, seen: { cancelled: boolean }) {
+  const bytes = new TextEncoder().encode(body);
+  return new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(bytes);
+      ctrl.close();
+    },
+    cancel() {
+      seen.cancelled = true;
+    },
+  });
+}
+
+const liveOpts = (f: typeof fetch, baseUrl = "https://model.test/v1") => ({
+  baseUrl,
+  model: "m",
+  apiKey: "k",
+  timeoutMs: 5_000,
+  fetch: f,
+});
+
+const deltaEvents = (pieces: string[]) =>
+  pieces.map((p) => `data: ${JSON.stringify({ choices: [{ delta: { content: p } }] })}\n\n`).join("");
+
+async function drain(gen: AsyncGenerator<string>) {
+  const out: string[] = [];
+  for await (const piece of gen) out.push(piece);
+  return out;
+}
+
+const SECOND_FLIGHT = "LH762-2026-12-21";
+
+describe("review: facts match the flight and the page", () => {
+  test("rights, warning and evidence belong to the flight shown, never to another flight", async () => {
+    const c = setup();
+    await cancelled(c);
+    const s = c.app.services;
+    s.trips.update(TRIP, (t) => ({
+      ...t,
+      flights: [
+        ...t.flights,
+        { ...t.flights[0]!, id: SECOND_FLIGHT, number: "762", schedDepUtc: "2026-12-21T19:00:00Z" },
+      ],
+    }));
+    s.timeline.append({
+      tripId: TRIP,
+      type: "disruption",
+      title: "LH762 delayed",
+      data: { flightId: SECOND_FLIGHT },
+    });
+    const f = await facts(c);
+    expect(f.flight!.id).toBe(SECOND_FLIGHT);
+    expect([f.rights, f.warning, f.evidence]).toEqual([null, null, null]);
+  });
+
+  test("a hotel lookup that never answers does not hold up the answer", async () => {
+    const c = setup();
+    await seed(c);
+    c.app.services.merchant.hotelsNear = () => new Promise(() => undefined);
+    const result = await Promise.race([
+      buildAskFacts(c.app.services, TRIP, { hotelTimeoutMs: 20 }),
+      new Promise<"hung">((r) => setTimeout(() => r("hung"), 1_000)),
+    ]);
+    expect(result).not.toBe("hung");
+    expect((result as AskFacts).hotels).toEqual([]);
+  });
+
+  test("the session limit and the spend are read together, not across the hotel lookup", async () => {
+    const c = setup();
+    await cancelled(c);
+    const s = c.app.services;
+    const order: string[] = [];
+    const current = s.sessions.current.bind(s.sessions);
+    const spentTotal = s.sessions.spentTotal.bind(s.sessions);
+    const hotelsNear = s.merchant.hotelsNear.bind(s.merchant);
+    s.sessions.current = (id) => (order.push("session"), current(id));
+    s.sessions.spentTotal = (id) => (order.push("spent"), spentTotal(id));
+    s.merchant.hotelsNear = async (...a) => {
+      const offers = await hotelsNear(...a);
+      order.push("hotels");
+      return offers;
+    };
+    await facts(c);
+    expect(order.lastIndexOf("spent")).toBeLessThan(order.indexOf("hotels"));
+    expect(order.lastIndexOf("session")).toBeLessThan(order.indexOf("hotels"));
+  });
+
+  test("one rate per hotel: room classes of the same hotel are not listed twice", async () => {
+    const c = setup();
+    await cancelled(c);
+    const s = c.app.services;
+    const real = await s.merchant.hotelsNear("FRA", "2026-12-20", "2026-12-21");
+    const first = rankOptions(real)[0]!;
+    const twin = real.find((o) => o.hotelId === first.hotelId)!;
+    s.merchant.hotelsNear = async () => [...real, { ...twin, roomClass: "superior" }];
+    const f = await facts(c);
+    const ids = f.hotels.map((h) => h.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(validateProgram(replayProgram("hotel", f), f)).toEqual({ ok: true, errors: [] });
+  });
+
+  test("an unprotected trip has no Tonight card, so Ask offers no way to it", async () => {
+    const c = setup();
+    await seed(c);
+    await c.post("/demo/flight", { id: "LH761-2026-12-20", state: "cancelled", reasonClass: "technical" });
+    await c.post("/demo/tick");
+    const f = await facts(c);
+    expect(f.flight!.state).toBe("cancelled");
+    expect(f.tonight!.card).toBe(false);
+    expect(replayProgram("hotel", f)).not.toContain("@OpenTonight");
+  });
+});
+
+describe("review: code-built copy tells the truth", () => {
+  test("a flight running thirty minutes late is not 'on schedule'", async () => {
+    const c = setup();
+    await seed(c);
+    const f = await facts(c);
+    const late: AskFacts = { ...f, flight: { ...f.flight!, state: "delayed", depDelayMin: 30 } };
+    const p = replayProgram("disruption", late);
+    expect(p).not.toContain("on schedule");
+    expect(p).toContain("late");
+    expect(validateProgram(p, late).ok).toBe(true);
+  });
+
+  test("with no flight the status answer says no status is available", async () => {
+    const c = setup();
+    await seed(c);
+    const f = await facts(c);
+    const none: AskFacts = { ...f, flight: null };
+    const p = replayProgram("disruption", none);
+    expect(p).not.toContain("on schedule");
+    expect(p).toContain("No flight status");
+    expect(validateProgram(p, none).ok).toBe(true);
+  });
+
+  test("travelers are told to confirm only when a hotel is waiting for them", async () => {
+    const c = setup();
+    await cancelled(c);
+    const f = await facts(c);
+    const t = f.tonight!;
+    const waiting: AskFacts = { ...f, tonight: { ...t, booked: null, pendingHotelId: f.hotels[0]!.id } };
+    const nothing: AskFacts = { ...f, tonight: { ...t, booked: null, pendingHotelId: null } };
+    expect(replayProgram("hotel", waiting)).toContain("Confirm");
+    expect(replayProgram("hotel", nothing)).not.toContain("Confirm");
+  });
+});
+
+describe("review: model text cannot make claims", () => {
+  const program = (title: string, note: string, tone = "warn") =>
+    `root = Answer(${JSON.stringify(title)}, [w, n])\nw = DoNotAccept("voucher")\nn = Note(${JSON.stringify(note)}, ${JSON.stringify(tone)})`;
+
+  test("an amount spelled out in words is rejected in a note and in a title", async () => {
+    const c = setup();
+    await cancelled(c);
+    const f = await facts(c);
+    const host = "A voucher can replace the cash you are owed. Ask for the refund in writing.";
+    expect(validateProgram(program("Keep your cash refund", "You are owed six hundred euros."), f).ok).toBe(
+      false,
+    );
+    expect(validateProgram(program("You are owed six hundred euros", host), f).ok).toBe(false);
+  });
+
+  test("the host's own sentences for these facts are accepted, with their own tone", async () => {
+    const c = setup();
+    await cancelled(c);
+    const f = await facts(c);
+    const host = "A voucher can replace the cash you are owed. Ask for the refund in writing.";
+    expect(validateProgram(program("Keep your cash refund", host), f)).toEqual({ ok: true, errors: [] });
+    expect(validateProgram(program("Keep your cash refund", host, "ok"), f).ok).toBe(false);
+  });
+
+  test("a sentence that is false for these facts is rejected", async () => {
+    const c = setup();
+    await seed(c);
+    const f = await facts(c);
+    const booked = "Layover booked a refundable hotel for tonight inside your limits. Keep every receipt.";
+    const p = `root = Answer("Your flight right now", [k, n])\nk = FlightStatusCard(${JSON.stringify(f.flight!.id)})\nn = Note(${JSON.stringify(booked)}, "warn")`;
+    expect(validateProgram(p, f).ok).toBe(false);
+  });
+
+  test("the model is given the allowed sentences to choose from", async () => {
+    const c = setup();
+    await cancelled(c);
+    const seen: { body?: Record<string, unknown> } = {};
+    const prov = fakeProvider(
+      'root = Answer("Keep your cash refund", [w])\nw = DoNotAccept("voucher")',
+      seen,
+    );
+    const live = setup({ cfg: LIVE, askFetch: prov });
+    await cancelled(live);
+    await ask(live, "Should I take this voucher?");
+    const user = (seen.body!.messages as { content: string }[])[1]!.content;
+    expect(user).toContain("Keep your cash refund");
+    expect(user).toContain("Ask for the refund in writing.");
+  });
+});
+
+describe("review: the live provider client is bounded and strict", () => {
+  test("refuses a non-HTTPS endpoint before sending the key, and never follows redirects", async () => {
+    let calls = 0;
+    let redirect: RequestRedirect | undefined;
+    const f = (async (_u: RequestInfo | URL, init?: RequestInit) => {
+      calls++;
+      redirect = init?.redirect;
+      return new Response(onceBody(deltaEvents(["a"]) + "data: [DONE]\n\n", { cancelled: false }));
+    }) as typeof fetch;
+    await expect(drain(streamCompletion(liveOpts(f, "http://model.test/v1"), "s", "u"))).rejects.toThrow(
+      /https/i,
+    );
+    expect(calls).toBe(0);
+    expect(await drain(streamCompletion(liveOpts(f), "s", "u"))).toEqual(["a"]);
+    expect(redirect).toBe("error");
+  });
+
+  test("cancels a rejected response body and keeps the HTTP error", async () => {
+    const seen = { cancelled: false };
+    const f = (async () => new Response(onceBody("busy", seen), { status: 503 })) as unknown as typeof fetch;
+    await expect(drain(streamCompletion(liveOpts(f), "s", "u"))).rejects.toThrow("provider status 503");
+    expect(seen.cancelled).toBe(true);
+  });
+
+  test("caps raw provider bytes, even one huge line with no newline", async () => {
+    const seen = { cancelled: false };
+    let pulls = 0;
+    const chunk = new TextEncoder().encode("x".repeat(64 * 1024));
+    const body = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        if (++pulls > 64) return ctrl.close();
+        ctrl.enqueue(chunk);
+      },
+      cancel() {
+        seen.cancelled = true;
+      },
+    });
+    const f = (async () => new Response(body)) as unknown as typeof fetch;
+    await expect(drain(streamCompletion(liveOpts(f), "s", "u"))).rejects.toThrow("too large");
+    expect(seen.cancelled).toBe(true);
+    expect(pulls).toBeLessThan(64);
+  });
+
+  test("an error event after a valid prefix is a failure, not a short program", async () => {
+    const body =
+      deltaEvents(["root = "]) + `data: ${JSON.stringify({ error: { message: "overloaded" } })}\n\n`;
+    const f = (async () => new Response(onceBody(body, { cancelled: false }))) as unknown as typeof fetch;
+    await expect(drain(streamCompletion(liveOpts(f), "s", "u"))).rejects.toThrow(/error/i);
+  });
+
+  test("a stream that ends without the completion marker is a failure", async () => {
+    const f = (async () =>
+      new Response(onceBody(deltaEvents(["root = "]), { cancelled: false }))) as unknown as typeof fetch;
+    await expect(drain(streamCompletion(liveOpts(f), "s", "u"))).rejects.toThrow(/ended early/i);
+  });
+
+  test("stops reading at the completion marker", async () => {
+    const seen = { cancelled: false };
+    let pulls = 0;
+    const first = new TextEncoder().encode(deltaEvents(["a"]) + "data: [DONE]\n\n");
+    const body = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        pulls++;
+        ctrl.enqueue(pulls === 1 ? first : new TextEncoder().encode(deltaEvents(["more"])));
+      },
+      cancel() {
+        seen.cancelled = true;
+      },
+    });
+    const f = (async () => new Response(body)) as unknown as typeof fetch;
+    expect(await drain(streamCompletion(liveOpts(f), "s", "u"))).toEqual(["a"]);
+    expect(seen.cancelled).toBe(true);
+  });
+});
+
+describe("review: the Ask route spends provider quota carefully", () => {
+  test("a traveler who leaves before the facts arrive never starts the provider request", async () => {
+    let calls = 0;
+    const prov = fakeProvider('root = Answer("Keep your cash refund", [w])\nw = DoNotAccept("voucher")');
+    const counting = (async (...a: Parameters<typeof fetch>) => {
+      calls++;
+      return prov(...a);
+    }) as typeof fetch;
+    const c = setup({ cfg: LIVE, askFetch: counting });
+    await cancelled(c);
+    const res = await c.post(`/trips/${TRIP}/ask`, { question: "Should I take this voucher?" });
+    await res.body!.cancel();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls).toBe(0);
+  });
+
+  test("live provider calls are capped across all trips; past the cap Ask answers in replay", async () => {
+    let calls = 0;
+    const prov = fakeProvider('root = Answer("Keep your cash refund", [w])\nw = DoNotAccept("voucher")');
+    const counting = (async (...a: Parameters<typeof fetch>) => {
+      calls++;
+      return prov(...a);
+    }) as typeof fetch;
+    const c = setup({ cfg: { ...LIVE, askLivePerMinute: 1 }, askFetch: counting });
+    await cancelled(c);
+    const first = await ask(c, "Should I take this voucher?");
+    const second = await ask(c, "Should I take this voucher?");
+    expect(first.events.at(-1)!.data).toMatchObject({ mode: "live" });
+    expect(second.events.at(-1)!.data).toMatchObject({ mode: "replay", fallback: "provider_unavailable" });
+    expect(calls).toBe(1);
+  });
+});
+
+describe("review: rate limits fail closed on bad config", () => {
+  test("a non-numeric or negative limit falls back to the default instead of turning the cap off", () => {
+    expect(loadConfig({ ASK_LIVE_PER_MINUTE: "abc" }).askLivePerMinute).toBe(30);
+    expect(loadConfig({ ASK_PER_MINUTE: "lots" }).askPerMinute).toBe(12);
+    expect(loadConfig({ ASK_LIVE_PER_MINUTE: "-1" }).askLivePerMinute).toBe(30);
+    expect(loadConfig({ ASK_LIVE_PER_MINUTE: "5" }).askLivePerMinute).toBe(5);
   });
 });
