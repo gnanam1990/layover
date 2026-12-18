@@ -116,6 +116,42 @@ test("claim: entitlements, receipt with tx link, letter, copy and email", async 
   await noSeriousA11y(page);
 });
 
+test("Ask Layover (replay, no key): four questions, four screens, figures from Layover, actions only navigate", async ({
+  page,
+}) => {
+  await page.goto(tripUrl);
+  const ask = page.getByRole("region", { name: "Ask Layover" });
+  const answer = ask.getByTestId("ask-answer");
+  const question = async (q: string, done: RegExp) => {
+    await ask.getByRole("button", { name: q }).click();
+    await expect(answer.getByRole("heading", { name: done })).toBeVisible();
+    await expect(ask.getByText("Replay layout · no model · every figure from Layover")).toBeVisible();
+  };
+
+  await question("My flight is cancelled tonight", /Here is what happens now/);
+  await expect(answer.getByRole("region", { name: "Flight status" }).getByText("Cancelled")).toBeVisible();
+
+  await question("Should I take this voucher?", /Keep your cash refund/);
+  await expect(answer.getByText("Don't accept a voucher if you want your cash refund")).toBeVisible();
+  await expect(answer.getByText("€600.00")).toBeVisible(); // from the rights engine, not the model
+
+  await question("Where can I stay near the airport?", /Places to stay near the airport/);
+  const hotels = answer.getByRole("region", { name: "Hotels near the airport" });
+  await expect(hotels.getByText("$96.00")).toBeVisible();
+  await expect(answer.getByRole("button", { name: /\b(book|pay)\b/i })).toHaveCount(0);
+  await shot(page, "s6-ask");
+  await hotels.getByRole("button", { name: "Go to the Tonight card" }).click();
+  await expect(page.getByRole("region", { name: "Tonight" })).toBeFocused();
+
+  await question("Draft my claim", /Your claim letter is drafted/);
+  const claim = answer.getByRole("region", { name: "Claim letter draft" });
+  await expect(claim.getByText("Claim value: €600.00 compensation + $96.00 in receipts")).toBeVisible();
+  await expect(claim.getByText(/Drafted, not filed/)).toBeVisible();
+  await noSeriousA11y(page);
+  await claim.getByRole("button", { name: "Open the claim" }).click();
+  await page.waitForURL(/\/claim$/);
+});
+
 test("keyboard: the main actions are reachable with Tab", async ({ page }) => {
   await page.goto("/");
   const reached = new Set<string>();

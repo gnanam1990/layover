@@ -46,10 +46,51 @@ With `REAL_DATA=1` Layover **buys real data through Kite Passport**, each lookup
 
 This mode pays on Base mainnet (Passport live mode + a small allowance). **Every data payment is then verified on-chain** (exact USDC amount from your Passport wallet) via Alchemy, or Base's public RPC when no `ALCHEMY_API_KEY` is set. Details: DECISIONS D12, D15.
 
+## Ask Layover (OpenUI)
+Built for the **OpenUI "Burn The Chat" buildathon (Application track)**. The trip page has an **Ask** bar. You ask a question in your own words and get a screen, not a chat reply.
+
+![Ask Layover answering "Where can I stay near the airport?"](docs/screens/s6-ask.png)
+
+**What OpenUI does here.** For each question the model picks which components to show and in what order, from a fixed library of nine: `Answer`, `Note`, `FlightStatusCard`, `RightsCard`, `DoNotAccept`, `HotelOptions`, `ClaimDraft`, `EvidenceChecklist` and `SpendMeter`. It writes an OpenUI Lang program that streams into `<Renderer>`. Different questions get different screens:
+
+| Question | Main block of the screen |
+|---|---|
+| "My flight is cancelled tonight" | `FlightStatusCard`, then the voucher warning and your rights |
+| "Should I take this voucher?" | `DoNotAccept` (keep your cash refund), then your rights |
+| "Where can I stay near the airport?" | `HotelOptions` (ranked, refundable), then the trip budget |
+| "Draft my claim" | `ClaimDraft`, then the evidence checklist |
+
+**What the model cannot do.** Code computes every fact and the model only arranges components.
+- The program carries **ids only** (a flight id, `eu261`, a hotel id). Each component looks up its figures in facts that core computed with the existing code: `assess()` and `needsVoucherWarning` (rights engine), `rankOptions` (rescue ranking), the claim pack, and the session budget. Amounts come only from the rights assessment and the merchant, and VERIFY amounts still say "up to".
+- The model receives **no amounts, names, booking references or airline text**. The traveler's question goes inside `<untrusted>`.
+- Generated screens have **no book or pay button**. The only two actions navigate: `@OpenTonight` scrolls to the fixed Tonight card (where the existing, policy-gated confirm button lives) and `@OpenClaim` opens the claim screen. Claims are **drafted, never filed**.
+- The server checks every program with `createParser` and then **fails closed**. It rejects unknown components, unknown ids, unoffered actions (including `@ToAssistant`, `@OpenUrl` and lists of steps), queries, mutations, state, digits or links in model text, more than 5 blocks and programs over 12,000 characters. A rejected program or a provider error is replaced by a **code-built program** showing the same facts, labelled "Replay layout (model output rejected)" or "(model unavailable)".
+- In live mode the browser shows "Building your answer…" and renders the program only after the server has validated it, so unchecked model text never reaches the screen.
+- The screen always shows which mode produced it: "Generated live" or "Replay layout · no model".
+
+**How it is wired.**
+- `packages/shared/src/openui/spec.ts` is the renderer-free spec, shared by the server and the browser.
+- `apps/web/lib/openui/library.tsx` holds the React renderers. They wrap the existing `RightsPanel`, `DoNotBanner` and `SpendMeter`.
+- `services/core/src/ask.ts` serves `POST /trips/:id/ask`. It streams server-sent events: `facts`, then `delta` pieces of the program, then `done` with the validated program.
+- `services/core/src/ask/` holds the query tools, the prompt and validator, and the Thesys streaming client.
+- `apps/web/components/AskBar.tsx` is the Ask bar. The existing `/api/core` proxy passes the stream through and keeps the local token on the server.
+
+**Run it.**
+```bash
+pnpm dev:offline     # replay mode, no key: open a trip, Load demo trip, Protect, Cancel flight, then use the Ask chips
+```
+Live mode: set `THESYS_API_KEY` and `MODEL_NAME` in `.env`, plus `MODEL_BASE_URL` (default `https://api.thesys.dev/v1`), then run `pnpm dev`. The key stays on the core server. `ASK_MODE=replay` forces replay. `ASK_PER_MINUTE` (default 12) limits asks per trip.
+
+**Limits.**
+- **Live generation has not been run against Thesys yet.** It is tested only with a fake provider. Until a live run is recorded, the demo uses replay mode and says so on screen.
+- Replay mode chooses the screen with a keyword match on the question, not a model. Odd phrasing falls back to an overview screen.
+- The demo trip departs Frankfurt, so the voucher answer shows the EU261 warning, not the US DOT one. A US flight shows the US DOT cash-refund warning from the same code.
+- Hotel options are the mock merchant's offers near the departure airport. In real-data mode with no bookable merchant offers, the list is empty.
+
 ## What is proven
 Real transactions on Kite testnet are listed in **[docs/PROVEN.md](docs/PROVEN.md)** (Act 1 payment, Act 1 refund, Act 2 payment).
 
-> Status: the code path is complete and tested end-to-end offline (201 unit tests + 6 Playwright/axe tests in CI). The live runs need the owner's Kite Passport login and SERV API key; their tx links are added to PROVEN.md as soon as they run.
+> Status: the code path is complete and tested end-to-end offline (257 passing unit tests + 7 Playwright/axe tests in CI). The live runs need the owner's Kite Passport login and SERV API key; their tx links are added to PROVEN.md as soon as they run.
 
 ## What is mocked
 - **Hotels and flight status** are a mock merchant and mock feed (`services/mocks`), controlled by the demo panel. Every demo trigger is labeled **Simulated** on the timeline.

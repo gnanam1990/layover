@@ -28,6 +28,15 @@ export interface Config {
   realHotelTtlMs: number;
   flightPollMs: number;
   port: number;
+  /** "Ask Layover" (OpenUI): live asks Thesys; replay needs no key and uses the code-built screens. */
+  askMode: "live" | "replay";
+  thesysApiKey?: string;
+  modelBaseUrl: string;
+  modelName: string;
+  modelTimeoutMs: number;
+  /** Pause between streamed pieces of a replay program, so the screen visibly streams in. */
+  askDelayMs: number;
+  askPerMinute: number;
 }
 
 const originOf = (u: string) => {
@@ -74,6 +83,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     realHotelTtlMs: Number(env.REAL_HOTEL_TTL_MS ?? 60 * 60_000),
     flightPollMs: Number(env.FLIGHT_POLL_MS ?? 5000),
     port: Number(env.CORE_PORT ?? 8787),
+    // Live only when asked for and fully configured; anything else stays in keyless replay mode.
+    askMode: env.ASK_MODE !== "replay" && env.THESYS_API_KEY && env.MODEL_NAME ? "live" : "replay",
+    ...(env.THESYS_API_KEY && { thesysApiKey: env.THESYS_API_KEY }),
+    modelBaseUrl: env.MODEL_BASE_URL || "https://api.thesys.dev/v1",
+    modelName: env.MODEL_NAME || "",
+    modelTimeoutMs: Number(env.MODEL_TIMEOUT_MS ?? 15000),
+    askDelayMs: Number(env.ASK_DELAY_MS ?? 60),
+    askPerMinute: Number(env.ASK_PER_MINUTE ?? 12),
   };
 }
 
@@ -89,6 +106,7 @@ export function testConfig(over: Partial<Config> = {}): Config {
     merchantUrl: "https://merchant.test",
     allowedOrigins: ["https://merchant.test"],
     merchantWallet: "0x1111111111111111111111111111111111111111",
+    askDelayMs: 0,
     ...over,
   };
 }

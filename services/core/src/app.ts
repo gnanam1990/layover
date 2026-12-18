@@ -17,6 +17,7 @@ import { mailtoLink } from "./claims/pack";
 import { FakePassport } from "./passport/fake";
 import { PassportError } from "./passport/errors";
 import { ServAuthError, ServError } from "./serv/client";
+import { mountAsk } from "./ask";
 import tripFixture from "../../../packages/shared/fixtures/trip.json";
 
 export interface AppDeps extends Services {
@@ -28,6 +29,8 @@ export type CreateAppOpts = ServiceOverrides & {
   cfg?: Partial<Config>;
   localToken?: string;
   services?: Services;
+  /** Provider fetch for "Ask Layover" live mode (tests pass a fake). */
+  askFetch?: typeof fetch;
 };
 
 const SimulatedBody = z.object({
@@ -220,6 +223,9 @@ export function createApp(o: CreateAppOpts = {}) {
   });
 
   app.get("/trips/:id/timeline", (c) => c.json(s.timeline.list(c.req.param("id"))));
+
+  // "Ask Layover": OpenUI picks the components; existing code computes every fact (see src/ask.ts).
+  mountAsk(app, s, { ...(o.askFetch && { fetch: o.askFetch }) });
 
   /** Real-data purchases (each a Kite Passport payment on Base) and their on-chain verification. */
   app.get("/data/purchases", (c) => {
